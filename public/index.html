@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NQ=F Time Cycle Analyzer 13（PineTS事前計算）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #131722; color: #d1d4dc; font-family: 'Segoe UI', 'Hiragino Kaku Gothic ProN', Meiryo, sans-serif; }
+  header { padding: 10px 12px 4px; }
+  h1 { font-size: 16px; margin: 0 0 4px; font-weight: 600; }
+  .sub { font-size: 12px; color: #787b86; line-height: 1.6; }
+  .tabs { display: flex; gap: 6px; padding: 8px 12px; flex-wrap: wrap; align-items: center; }
+  .tabs button {
+    background: #1e2530; color: #d1d4dc; border: 1px solid #363c4e; border-radius: 6px;
+    padding: 7px 16px; font-size: 14px; cursor: pointer; min-height: 36px;
+  }
+  .tabs button.active { background: #2962FF; border-color: #2962FF; color: #fff; }
+  .tabs button:active { transform: translateY(1px); }
+  .tabs .spacer { flex: 1; }
+  #chartWrap { position: relative; width: 100%; }
+  canvas { display: block; width: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  .tableWrap { overflow-x: auto; padding: 10px 12px; }
+  table { border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+  th, td { border: 1px solid #363c4e; padding: 5px 10px; text-align: center; color: #fff; }
+  th { background: #2a2e39; }
+  td.rowhead-hh { background: #2962FF; }
+  td.rowhead-ll { background: #089981; }
+  footer { padding: 4px 12px 18px; font-size: 11px; color: #787b86; line-height: 1.7; }
+  #err { color: #ef5350; padding: 12px; font-size: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">NQ=F（CME ナスダック100先物）· Time Cycle Analyzer 13</h1>
+  <div class="sub" id="meta">読み込み中…</div>
+</header>
+<div class="tabs" id="tabs">
+  <button data-tf="1H">1H</button>
+  <button data-tf="4H">4H</button>
+  <button data-tf="1D">1D</button>
+  <span class="spacer"></span>
+  <button id="resetView" type="button">表示リセット</button>
+</div>
+<div id="err" hidden></div>
+<div id="chartWrap"><canvas id="cv"></canvas></div>
+<div class="tableWrap"><table id="stats"></table></div>
+<footer>
+  <div>時間窓（ボックス）は<b>未検証の表示</b>です。予測の正確さが検証されたものではありません。</div>
+  <div>データ源: Yahoo Finance（NQ=F）。GitHub Actions 上で PineTS（pinets 0.13.1）が TimeCycleAnalyzer13.pine を事前実行し、結果を静的表示しています（実 TradingView 画面ではありません）。日時は JST。ドラッグで移動、ホイール／ピンチで拡大縮小できます。</div>
+</footer>
+<script>
+'use strict';
+let DATA = null;
+let tf = '1H';
+let view = null; // {start, end} 絶対バーインデックス（end は未来側含む）
+
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+const jstFmt = new Intl.DateTimeFormat('ja-JP', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short' });
+const num = v => Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+function defaultView(d) {
+  const past = tf === '1D' ? 250 : 210;
+  const maxRight = Math.max(d.lastIdx + 40, ...d.boxes.map(b => b.right + 14));
+  return { start: Math.max(d.startIdx, d.lastIdx - past), end: maxRight };
+}
+function clampView(d) {
+  const maxEnd = Math.max(d.lastIdx + 80, ...d.boxes.map(b => b.right + 30));
+  const span = view.end - view.start;
+  if (span < 30) view.end = view.start + 30;
+  if (view.start < d.startIdx) { view.end += d.startIdx - view.start; view.start = d.startIdx; }
+  if (view.end > maxEnd) { view.start -= view.end - maxEnd; view.end = maxEnd; }
+  if (view.start < d.startIdx) view.start = d.startIdx;
+}
+
+function draw() {
+  if (!DATA) return;
+  const d = DATA.timeframes[tf];
+  clampView(d);
+  const wrapW = document.getElementById('chartWrap').clientWidth;
+  const H = Math.max(320, Math.min(640, Math.round(wrapW * 0.56)));
+  const dpr = window.devicePixelRatio || 1;
+  cv.style.height = H + 'px';
+  cv.width = Math.round(wrapW * dpr);
+  cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const W = wrapW, AXIS = 64, TOP = 14, BOT = 30;
+  const plotW = W - AXIS, plotH = H - TOP - BOT;
+  const n = view.end - view.start;
+  const x = idx => (idx - view.start + 0.5) / n * plotW;
+  const bw = Math.max(1, plotW / n * 0.72);
+  const vis = d.candles.filter(c => c.idx >= view.start && c.idx < view.end);
+  let ymin = Infinity, ymax = -Infinity;
+  for (const c of vis) { ymin = Math.min(ymin, c.low); ymax = Math.max(ymax, c.high); }
+  for (const b of d.boxes) {
+    if (b.right < view.start || b.left > view.end) continue;
+    ymin = Math.min(ymin, b.bottom); ymax = Math.max(ymax, b.top);
+  }
+  if (!isFinite(ymin)) { ymin = d.last.low; ymax = d.last.high; }
+  const pad = (ymax - ymin) * 0.07 || 1; ymin -= pad; ymax += pad;
+  const y = p => TOP + (ymax - p) / (ymax - ymin) * plotH;
+
+  ctx.fillStyle = '#131722'; ctx.fillRect(0, 0, W, H);
+  // 未来側シェーディング
+  ctx.fillStyle = 'rgba(255,255,255,0.025)';
+  const fx = x(d.lastIdx + 1) - bw / 2;
+  if (fx < plotW) ctx.fillRect(Math.max(0, fx), TOP, plotW - Math.max(0, fx), plotH);
+  // 価格グリッド
+  ctx.strokeStyle = '#1e2530'; ctx.fillStyle = '#787b86'; ctx.font = '11px sans-serif'; ctx.textAlign = 'left';
+  for (let i = 0; i <= 8; i++) {
+    const p = ymin + (ymax - ymin) / 8 * i, yy = y(p);
+    ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(plotW, yy); ctx.stroke();
+    ctx.fillText(p.toLocaleString('en-US', { maximumFractionDigits: 0 }), plotW + 6, yy + 4);
+  }
+  // 日付グリッド
+  ctx.textAlign = 'center';
+  const every = tf === '1H' ? 24 : 20;
+  const fmt = ms => { const dt = new Date(ms); return (dt.getMonth() + 1) + '/' + dt.getDate(); };
+  for (const c of vis) {
+    if (c.idx % every !== 0) continue;
+    ctx.strokeStyle = '#1a2029';
+    ctx.beginPath(); ctx.moveTo(x(c.idx), TOP); ctx.lineTo(x(c.idx), TOP + plotH); ctx.stroke();
+    ctx.fillStyle = '#787b86'; ctx.fillText(fmt(c.openTime), x(c.idx), H - 10);
+  }
+  // ボックス（ローソクの下）
+  for (const b of d.boxes) {
+    const x1 = x(b.left) - bw / 2, x2 = x(b.right) + bw / 2, y1 = y(b.top), y2 = y(b.bottom);
+    if (x2 < 0 || x1 > plotW) continue;
+    ctx.fillStyle = b.color + '26'; ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.strokeStyle = b.color; ctx.lineWidth = 1; ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    ctx.fillStyle = '#fff'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+    const lines = String(b.text || '').split('\n');
+    lines.forEach((ln, i) => ctx.fillText(ln, (x1 + x2) / 2, (y1 + y2) / 2 + (i - (lines.length - 1) / 2) * 13 + 4));
+    ctx.fillStyle = b.color; ctx.font = '10px sans-serif';
+    ctx.textAlign = 'right'; ctx.fillText(b.edgeLabels[0] || '', x1 - 3, y1 - 4);
+    ctx.textAlign = 'left'; ctx.fillText(b.edgeLabels[1] || '', Math.min(x2 + 3, plotW - 58), y1 - 4);
+  }
+  // ローソク
+  for (const c of vis) {
+    const up = c.close >= c.open, col = up ? '#26a69a' : '#ef5350';
+    ctx.strokeStyle = col;
+    ctx.beginPath(); ctx.moveTo(x(c.idx), y(c.high)); ctx.lineTo(x(c.idx), y(c.low)); ctx.stroke();
+    ctx.fillStyle = col;
+    const t = y(Math.max(c.open, c.close)), bt = y(Math.min(c.open, c.close));
+    ctx.fillRect(x(c.idx) - bw / 2, t, bw, Math.max(1, bt - t));
+  }
+  // ピボット三角
+  for (const p of d.pivots) {
+    if (p.idx < view.start || p.idx >= view.end) continue;
+    const xx = x(p.idx);
+    ctx.fillStyle = p.type === 'L' ? '#F23645' : '#2962FF';
+    ctx.beginPath();
+    if (p.type === 'L') { const yy = y(p.price) + 14; ctx.moveTo(xx, yy - 8); ctx.lineTo(xx - 5, yy + 2); ctx.lineTo(xx + 5, yy + 2); }
+    else { const yy = y(p.price) - 14; ctx.moveTo(xx, yy + 8); ctx.lineTo(xx - 5, yy - 2); ctx.lineTo(xx + 5, yy - 2); }
+    ctx.closePath(); ctx.fill();
+  }
+  // 現在バー境界
+  if (fx >= 0 && fx <= plotW) {
+    ctx.strokeStyle = '#f0b90b'; ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(fx, TOP); ctx.lineTo(fx, TOP + plotH); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#f0b90b'; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+    ctx.fillText('現在（最終バー）', fx - 4, TOP + 14);
+  }
+  // 最終価格タグ
+  ctx.fillStyle = '#26a69a'; ctx.fillRect(plotW + 2, y(d.last.close) - 10, AXIS - 4, 20);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.font = '11px sans-serif';
+  ctx.fillText(num(d.last.close), plotW + 6, y(d.last.close) + 4);
+}
+
+function renderMeta() {
+  const d = DATA.timeframes[tf];
+  const gen = jstFmt.format(new Date(DATA.generatedAt));
+  const lp = d.lastLowPivot, hp = d.lastHighPivot;
+  document.getElementById('meta').innerHTML =
+    `${tf} · PivotLen ${d.pivotLen} · 最終バー ${jstFmt.format(new Date(d.last.openTime))} JST · ` +
+    `O ${num(d.last.open)} H ${num(d.last.high)} L ${num(d.last.low)} C ${num(d.last.close)}<br>` +
+    `直近安値ピボット ${lp ? jstFmt.format(new Date(lp.time)) + ' @' + num(lp.price) : '—'} · ` +
+    `直近高値ピボット ${hp ? jstFmt.format(new Date(hp.time)) + ' @' + num(hp.price) : '—'}<br>` +
+    `生成: ${gen} JST（${DATA.mode}）`;
+  // 統計テーブル
+  const rows = d.statsRows || [];
+  const tbl = document.getElementById('stats');
+  tbl.innerHTML = rows.map((r, ri) =>
+    '<tr>' + r.map((c, ci) => {
+      if (ri === 0) return `<th>${c ?? ''}</th>`;
+      const cls = ci === 0 ? (ri === 1 ? ' class="rowhead-hh"' : ' class="rowhead-ll"') : '';
+      return `<td${cls}>${c ?? ''}</td>`;
+    }).join('') + '</tr>').join('');
+}
+
+function setTf(next) {
+  tf = next;
+  document.querySelectorAll('#tabs button[data-tf]').forEach(b => b.classList.toggle('active', b.dataset.tf === tf));
+  view = defaultView(DATA.timeframes[tf]);
+  renderMeta();
+  draw();
+}
+
+document.querySelectorAll('#tabs button[data-tf]').forEach(b =>
+  b.addEventListener('click', () => setTf(b.dataset.tf)));
+document.getElementById('resetView').addEventListener('click', () => {
+  view = defaultView(DATA.timeframes[tf]); draw();
+});
+window.addEventListener('resize', draw);
+
+// パン（ドラッグ／1本指）とズーム（ホイール／ピンチ）
+const pointers = new Map();
+let pinchDist = 0;
+cv.addEventListener('pointerdown', e => { pointers.set(e.pointerId, { x: e.clientX, y: e.clientY }); cv.setPointerCapture(e.pointerId); });
+cv.addEventListener('pointerup', e => pointers.delete(e.pointerId));
+cv.addEventListener('pointercancel', e => pointers.delete(e.pointerId));
+cv.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId) || !DATA) return;
+  const prev = pointers.get(e.pointerId);
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  const plotW = cv.clientWidth - 64;
+  if (pointers.size === 1) {
+    const dxBars = (e.clientX - prev.x) / plotW * (view.end - view.start);
+    view.start -= dxBars; view.end -= dxBars;
+    draw();
+  } else if (pointers.size === 2) {
+    const pts = [...pointers.values()];
+    const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    if (pinchDist > 0 && dist > 0) zoomAt((pts[0].x + pts[1].x) / 2, pinchDist / dist);
+    pinchDist = dist;
+  }
+});
+cv.addEventListener('pointerup', () => { pinchDist = 0; });
+function zoomAt(clientX, factor) {
+  const rect = cv.getBoundingClientRect();
+  const plotW = cv.clientWidth - 64;
+  const frac = Math.min(1, Math.max(0, (clientX - rect.left) / plotW));
+  const center = view.start + frac * (view.end - view.start);
+  let span = (view.end - view.start) * factor;
+  span = Math.max(30, Math.min(700, span));
+  view.start = center - frac * span;
+  view.end = view.start + span;
+  draw();
+}
+cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.deltaY > 0 ? 1.15 : 0.87); }, { passive: false });
+
+fetch('data.json')
+  .then(r => { if (!r.ok) throw new Error('data.json HTTP ' + r.status); return r.json(); })
+  .then(j => { DATA = j; setTf('1H'); })
+  .catch(e => {
+    const el = document.getElementById('err');
+    el.hidden = false;
+    el.textContent = 'データ読み込み失敗: ' + e.message;
+    document.getElementById('meta').textContent = '';
+  });
+</script>
+</body>
+</html>

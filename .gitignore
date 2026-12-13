@@ -1,0 +1,5 @@
+node_modules/
+dist/
+# Pine ソースは公開しない（Actions では Secret PINE_SOURCE から注入）
+src/*.pine
+preview-*.png

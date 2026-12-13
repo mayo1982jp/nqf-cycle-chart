@@ -1,0 +1,1 @@
+{"dependencies":{"pinets":"0.13.1"},"description":"GitHub Actions で PineTS を事前実行し、結果を GitHub Pages に静的チャートとして公開する試作","engines":{"node":">=20"},"name":"pinets-pages-prototype","private":true,"scripts":{"build":"node scripts/build.mjs","build:offline":"OFFLINE_DATA_DIR=../pinets-test node scripts/build.mjs"},"type":"module","version":"0.1.0"}
